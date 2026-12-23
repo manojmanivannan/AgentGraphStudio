@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 from collections.abc import Callable, Iterator
@@ -6,6 +7,8 @@ from typing import Any, cast
 
 import dspy
 import mlflow
+from dspy.adapters.types.tool import Tool
+from dspy.utils.exceptions import ContextWindowExceededError
 from mlflow.entities import LiveSpan
 
 from canvas_server.config import settings
@@ -64,10 +67,10 @@ def set_span_attributes(span: LiveSpan | None, attributes: dict[str, Any]) -> No
         logger.debug("Failed to set MLflow span attributes", exc_info=True)
 
 
-class StreamingReAct(dspy.ReAct):
-    """A dspy.ReAct subclass that emits events at each iteration of the ReAct loop.
+class StreamingReAct(dspy.Module):
+    """A DSPy agent that emits events at each iteration of the ReAct loop.
 
-    This class intercepts the internal ReAct loop to stream intermediate steps
+    This class runs a ReAct loop to stream intermediate steps
     (thoughts, tool starts, tool results) back to the UI in real-time. It also
     handles Human-in-the-Loop (HITL) tool approvals by pausing execution until
     a client response is received.
@@ -84,8 +87,51 @@ class StreamingReAct(dspy.ReAct):
         tools: list[Callable[..., Any]],
         max_iters: int = 10,
     ) -> None:
-        super().__init__(signature, tools, max_iters)
+        super().__init__()
+        self.max_iters = max_iters
+        self.tools = {
+            tool.name: tool
+            for tool in (t if isinstance(t, Tool) else Tool(t) for t in tools)
+        }
+        inputs = dict(signature.input_fields)
+        outputs = dict(signature.output_fields)
+        tool_descriptions = "\n".join(str(tool) for tool in self.tools.values())
+        instructions = (
+            f"{signature.instructions}\n"
+            "Reason step by step and choose one tool at a time. "
+            "Use finish when ready to produce the final answer. "
+            f"Available tools:\n{tool_descriptions}"
+        )
+        signature_factory = cast(Any, dspy.Signature)
+        react_signature = (
+            signature_factory(inputs, instructions)
+            .append("trajectory", dspy.InputField(), type_=str)
+            .append("next_thought", dspy.OutputField(), type_=str)
+            .append("next_tool_name", dspy.OutputField(), type_=str)
+            .append("next_tool_args", dspy.OutputField(), type_=dict[str, Any])
+        )
+        extract_signature = signature_factory(
+            {**inputs, **outputs}, str(signature.instructions)
+        ).append("trajectory", dspy.InputField(), type_=str)
+        self.react = dspy.Predict(react_signature)
+        self.extract = dspy.ChainOfThought(extract_signature)
         self._event_callbacks: list[EventCallback] = []
+
+    async def _async_call_with_potential_trajectory_truncation(
+        self, module: Any, trajectory: dict[str, Any], **input_args: Any
+    ) -> Any:
+        remaining = dict(trajectory)
+        for attempt in range(3):
+            try:
+                return await module.acall(
+                    **input_args, trajectory=json.dumps(remaining, default=str)
+                )
+            except ContextWindowExceededError:
+                if attempt == 2 or len(remaining) <= 4:
+                    raise
+                for key in list(remaining)[:4]:
+                    remaining.pop(key)
+        raise RuntimeError("Unable to process trajectory")
 
     def on_event(self, callback: EventCallback) -> None:
         """Registers a callback function to receive streaming events.
@@ -166,10 +212,7 @@ class StreamingReAct(dspy.ReAct):
                 # observation instead of raising out of the loop. The guarded
                 # reference also serves the invocation below, so no unguarded
                 # ``self.tools[name]`` lookup remains.
-                # dspy rebinds ReAct.tools to a name → Tool dict at runtime,
-                # but its ``tools: list[Callable]`` annotation makes pyright
-                # infer the attribute as a list — cast before the dict lookup.
-                tool_obj = cast(dict[str, Any], self.tools).get(pred.next_tool_name)
+                tool_obj = self.tools.get(pred.next_tool_name)
                 if tool_obj is None:
                     observation = (
                         f"Execution error in {pred.next_tool_name}: "
