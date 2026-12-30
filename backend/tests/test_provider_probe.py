@@ -18,8 +18,13 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import canvas_server
+from canvas_server.provider_config import ProviderConfig
+from canvas_server.runner.rag_helper import get_embedder as build_embedder
 
 _PROBE_SCRIPT = """
 import asyncio
@@ -97,3 +102,33 @@ def test_chat_probe_reaches_the_endpoint_with_a_key():
     detail = _run_probe_script()["dummy_key"]["chat"].lower()
     assert "empty credential" not in detail
     assert _reached_transport(detail)
+
+
+@pytest.mark.parametrize("provider,model", [
+    ("ollama", "nomic-embed-text"),
+    ("openai", "text-embedding-3-small"),
+])
+def test_embeddings_use_configured_provider(monkeypatch, provider, model):
+    calls = []
+
+    def embedding(**kwargs):
+        calls.append(kwargs)
+        return {"data": [{"embedding": [0.25, 0.75]}]}
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(embedding=embedding))
+    config = ProviderConfig(
+        profile="test",
+        llm_provider_type=provider,
+        llm_base_url="http://example.test",
+        llm_api_key="test-key",
+        llm_model="test-model",
+        mem0_embedder_model=model,
+        mem0_embedder_dimensions=2,
+    )
+
+    vectors = build_embedder(config)(["query"], caching=False)
+
+    assert vectors.tolist() == [[0.25, 0.75]]
+    assert calls[0]["model"] == f"{provider}/{model}"
+    assert calls[0]["input"] == ["query"]
+    assert calls[0]["api_base"] == "http://example.test"

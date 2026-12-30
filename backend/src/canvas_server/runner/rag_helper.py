@@ -120,7 +120,13 @@ def get_embedder(
         kwargs["api_key"] = active.llm_api_key
         kwargs["api_base"] = active.llm_base_url
 
-    return dspy.Embedder(model=model_name, **kwargs)
+    def embed(texts: list[str], **options: Any) -> list[list[float]]:
+        import litellm
+
+        response: Any = litellm.embedding(model=model_name, input=texts, **options)
+        return [item["embedding"] for item in response["data"]]
+
+    return dspy.Embedder(model=embed, **kwargs)
 
 
 class RAGIndexManager:

@@ -13,7 +13,9 @@ instead of raising.
 
 from unittest.mock import MagicMock, patch
 
+import dspy
 import pytest
+from dspy.utils import DummyLM
 
 from canvas_server.streaming_react import StreamingReAct
 
@@ -112,3 +114,38 @@ async def test_known_tool_invocation_still_works():
     assert result.trajectory["observation_0"] == "tool output"
     tool_results = [e for e in events if e["type"] == "tool_result"]
     assert tool_results[0]["output"] == "tool output"
+
+
+@pytest.mark.asyncio
+async def test_real_dspy_workflow_streams_tool_and_returns_answer():
+    class Signature(dspy.Signature):
+        user_request: str = dspy.InputField()
+        history: dspy.History = dspy.InputField()
+        process_result: str = dspy.OutputField()
+
+    def lookup(query: str) -> str:
+        """Look up a value."""
+        return f"found {query}"
+
+    lm = DummyLM([
+        {"next_thought": "Look it up", "next_tool_name": "lookup", "next_tool_args": {"query": "weather"}},
+        {"next_thought": "Done", "next_tool_name": "finish", "next_tool_args": {}},
+        {"plan": {"content": "Use the result"}, "process_result": "found weather"},
+    ])
+    agent = StreamingReAct(Signature, tools=[lookup])
+    events = []
+
+    async def record(event):
+        events.append(event)
+
+    agent.on_event(record)
+    with dspy.context(lm=lm):
+        result = await agent.aforward(
+            user_request="Check weather", history=dspy.History(messages=[])
+        )
+
+    assert result.process_result == "found weather"
+    assert result.trajectory["observation_0"] == "found weather"
+    assert [event["type"] for event in events] == [
+        "thought", "tool_start", "tool_result", "thought"
+    ]
